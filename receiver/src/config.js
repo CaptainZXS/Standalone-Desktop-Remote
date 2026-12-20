@@ -6,21 +6,45 @@ const path = require('path');
 const DEFAULTS = Object.freeze({
     bind: '0.0.0.0',
     port: 8765,
-    pin: '1234',
-    targetWindowTitle: 'Emby',
-    targetProcess: '(chrome|msedge|firefox|brave|opera|vivaldi|chromium)\\.exe'
+    pin: '1234'
 });
 
 const ENV_NAMES = Object.freeze({
     bind: 'MEDIA_REMOTE_BIND',
     port: 'MEDIA_REMOTE_PORT',
-    pin: 'MEDIA_REMOTE_PIN',
-    targetWindowTitle: 'MEDIA_REMOTE_TARGET_TITLE',
-    targetProcess: 'MEDIA_REMOTE_TARGET_PROCESS'
+    pin: 'MEDIA_REMOTE_PIN'
 });
 
+// True when this code is running from the standalone packaged executable
+// (Node.js single-executable application) rather than from source with `node`.
+function isPackagedExecutable() {
+    if (process.pkg) return true;
+    try {
+        const sea = require('node:sea');
+        return !!(sea && typeof sea.isSea === 'function' && sea.isSea());
+    } catch (error) {
+        return false;
+    }
+}
+
+/**
+ * Config lookup path. The standalone EXE reads config.json sitting next to the
+ * EXE; running from source reads receiver/config.json next to receiver/server.js.
+ */
+function defaultConfigPath() {
+    if (isPackagedExecutable()) {
+        return path.join(path.dirname(process.execPath), 'config.json');
+    }
+    return path.join(__dirname, '..', 'config.json');
+}
+
 function validateConfig(input) {
-    const config = Object.assign({}, DEFAULTS, input || {});
+    input = input || {};
+    const config = {
+        bind: input.bind !== undefined ? input.bind : DEFAULTS.bind,
+        port: input.port !== undefined ? input.port : DEFAULTS.port,
+        pin: input.pin !== undefined ? input.pin : DEFAULTS.pin
+    };
 
     if (typeof config.bind !== 'string' || config.bind.trim() === '') {
         throw new Error('config.bind must be a non-empty listen address (use 0.0.0.0 for LAN access).');
@@ -41,34 +65,16 @@ function validateConfig(input) {
         throw new Error('config.pin must be at most 64 characters long.');
     }
 
-    if (typeof config.targetWindowTitle !== 'string' || config.targetWindowTitle.trim() === '') {
-        throw new Error('config.targetWindowTitle must be a non-empty regular expression (for example "Emby").');
-    }
-    config.targetWindowTitle = config.targetWindowTitle.trim();
-
-    if (typeof config.targetProcess !== 'string') {
-        throw new Error('config.targetProcess must be a string regular expression, or "" to match any process.');
-    }
-    config.targetProcess = config.targetProcess.trim();
-
-    try {
-        new RegExp(config.targetWindowTitle, 'i');
-    } catch (error) {
-        throw new Error('config.targetWindowTitle is not a valid regular expression: ' + error.message);
-    }
-    try {
-        new RegExp(config.targetProcess || '.*', 'i');
-    } catch (error) {
-        throw new Error('config.targetProcess is not a valid regular expression: ' + error.message);
-    }
-
-    config.dryRun = config.dryRun === true;
+    // Legacy targetWindowTitle / targetProcess keys from older config files are
+    // intentionally ignored: the receiver no longer searches for or focuses a
+    // specific window and always injects into the active foreground window.
+    config.dryRun = input.dryRun === true;
     return config;
 }
 
 /**
- * Load receiver/config.json (or MEDIA_REMOTE_CONFIG), then apply environment
- * overrides. Precedence: environment > config file > built-in defaults.
+ * Load the receiver config file (or MEDIA_REMOTE_CONFIG), then apply
+ * environment overrides. Precedence: environment > config file > defaults.
  */
 function loadConfig(options) {
     options = options || {};
@@ -77,7 +83,7 @@ function loadConfig(options) {
 
     const configPath = options.configPath ||
         env.MEDIA_REMOTE_CONFIG ||
-        path.join(__dirname, '..', 'config.json');
+        defaultConfigPath();
     const resolvedPath = path.resolve(configPath);
 
     let fileConfig = {};
@@ -97,8 +103,7 @@ function loadConfig(options) {
     const merged = {};
     Object.keys(ENV_NAMES).forEach(function (key) {
         let envValue = env[ENV_NAMES[key]];
-        // Empty environment variables are treated as unset. An empty
-        // targetProcess in config.json is still valid and means "any process".
+        // Empty environment variables are treated as unset.
         if (envValue === '') envValue = undefined;
 
         if (envValue !== undefined && envValue !== null) {
@@ -124,6 +129,8 @@ function loadConfig(options) {
 
 module.exports = {
     DEFAULTS: DEFAULTS,
+    isPackagedExecutable: isPackagedExecutable,
+    defaultConfigPath: defaultConfigPath,
     validateConfig: validateConfig,
     loadConfig: loadConfig
 };

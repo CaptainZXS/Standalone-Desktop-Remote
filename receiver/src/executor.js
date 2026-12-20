@@ -3,9 +3,9 @@
 const { getCommand } = require('./commands');
 
 /**
- * Serializes command execution so only one window-focus + SendInput sequence
- * runs at a time. Repeated volume/seek commands and multiple phones queue
- * fairly, and the queue is bounded so a runaway client cannot pile up work.
+ * Serializes command execution so only one SendInput sequence runs at a time.
+ * Repeated volume/seek commands and multiple phones queue fairly, and the queue
+ * is bounded so a runaway client cannot pile up work.
  */
 function createExecutor(platform, options) {
     options = options || {};

@@ -7,7 +7,7 @@
   "scripts": {
     "start": "node receiver/server.js",
     "start:dry": "node receiver/server.js --dry-run",
-    "test": "node --test receiver/test/commands.test.js receiver/test/server.test.js"
+    "test": "node --test receiver/test/commands.test.js receiver/test/server.test.js receiver/test/windows-platform.test.js"
   },
   "keywords": [
     "emby",

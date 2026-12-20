@@ -16,8 +16,6 @@ function testConfig(overrides) {
         bind: '127.0.0.1',
         port: 0,
         pin: '1234',
-        targetWindowTitle: 'Emby',
-        targetProcess: '',
         dryRun: true
     }, overrides || {});
 }
@@ -25,8 +23,8 @@ function testConfig(overrides) {
 async function boot(t, options) {
     options = options || {};
     const platform = options.platform || createDryRunPlatform();
-    if (options.targetAvailable === false && typeof platform._setAvailable === 'function') {
-        platform._setAvailable(false);
+    if (options.foregroundAvailable === false && typeof platform._setForegroundAvailable === 'function') {
+        platform._setForegroundAvailable(false);
     }
     const receiver = await startReceiver({
         config: testConfig(options.config),
@@ -319,7 +317,7 @@ test('WebSocket requires auth, sends ready catalog, and executes every whitelist
     assert.equal(ready.type, 'ready');
     assert.equal(ready.version, TEST_VERSION);
     assert.equal(ready.target.detected, true);
-    assert.equal(ready.target.process, 'chrome.exe');
+    assert.equal(ready.target.process, 'foreground-app');
     assert.equal(Object.keys(ready.commands).length, Object.keys(COMMANDS).length);
     assert.deepEqual(ready.commands['play.selected'], { label: 'Play selected', shortcut: 'Ctrl+Shift+P' });
 
@@ -403,8 +401,11 @@ test('WebSocket rejects unknown browser origins and non-/ws upgrade paths', asyn
     );
 });
 
-test('target unavailable reports errors instead of sending keys elsewhere', async function (t) {
-    const ctx = await boot(t, { targetAvailable: false });
+test('commands go to the active foreground window with no target detection gate', async function (t) {
+    // Simulate a desktop where foreground window reporting is unavailable. The
+    // old receiver refused to inject; the global receiver must still send keys
+    // because SendInput targets whatever window currently has focus.
+    const ctx = await boot(t, { foregroundAvailable: false });
     const headers = { 'Content-Type': 'application/json', 'X-Pairing-Pin': '1234' };
 
     const health = await request(ctx.baseUrl + '/api/health');
@@ -416,23 +417,24 @@ test('target unavailable reports errors instead of sending keys elsewhere', asyn
         headers: headers,
         body: JSON.stringify({ command: 'play.toggle' })
     });
-    assert.equal(httpCommand.response.status, 503);
-    assert.equal(httpCommand.body.ok, false);
-    assert.equal(httpCommand.body.code, 'TARGET_NOT_FOUND');
+    assert.equal(httpCommand.response.status, 200);
+    assert.equal(httpCommand.body.ok, true);
+    assert.equal(httpCommand.body.shortcut, 'Space');
     assert.equal(httpCommand.body.target.detected, false);
-    assert.equal(ctx.platform._history.length, 0);
+    assert.equal(ctx.platform._history.length, 1);
+    assert.deepEqual(Array.from(ctx.platform._history[0].keys), ['Space']);
 
     const auth = await authenticate(ctx.wsUrl, '1234');
     t.after(function () { auth.client.close(); });
     assert.equal(auth.ready.target.detected, false);
-    auth.client.send({ type: 'command', id: 'no-target', command: 'play.toggle' });
+    auth.client.send({ type: 'command', id: 'no-foreground', command: 'play.toggle' });
     const result = await auth.client.next();
     assert.equal(result.type, 'result');
-    assert.equal(result.id, 'no-target');
-    assert.equal(result.ok, false);
-    assert.equal(result.code, 'TARGET_NOT_FOUND');
+    assert.equal(result.id, 'no-foreground');
+    assert.equal(result.ok, true);
     assert.equal(result.target.detected, false);
-    assert.equal(ctx.platform._history.length, 0);
+    assert.equal(ctx.platform._history.length, 2);
+    assert.deepEqual(Array.from(ctx.platform._history[1].keys), ['Space']);
 });
 
 test('oversized command body is rejected before execution', async function (t) {

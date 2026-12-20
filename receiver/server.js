@@ -5,8 +5,9 @@
  *
  * This is NOT a desktop UI and NOT the Android frontend. It is the small
  * local-network agent that the Android WebView remote talks to over HTTP and
- * WebSocket so that real Windows keyboard input can be injected into the Emby
- * browser window. The remote interface lives in the Android app.
+ * WebSocket so that real Windows keyboard input can be injected into whichever
+ * application, browser, website, or media player currently has focus. The
+ * remote interface lives in the Android app.
  *
  * Security model:
  *   - Bind to LAN (default 0.0.0.0) but reject non-loopback/private addresses.
@@ -15,8 +16,9 @@
  *     text, shell commands or arbitrary keyboard instructions from clients.
  *   - Restrict browser origins to the Android app's virtual origin and
  *     localhost; non-browser clients (tests/curl) send no Origin header.
- *   - Never inject unless the target Emby window was focused and verified as
- *     the foreground window immediately before SendInput.
+ *   - Inject only whitelisted shortcuts through SendInput into the currently
+ *     active foreground window. The receiver never searches for Emby, matches
+ *     browser titles/processes, or force-focuses any window.
  */
 
 const http = require('http');
@@ -25,7 +27,7 @@ const express = require('express');
 const { WebSocketServer, WebSocket } = require('ws');
 
 const pkg = require('../package.json');
-const { loadConfig, validateConfig } = require('./src/config');
+const { loadConfig, validateConfig, isPackagedExecutable } = require('./src/config');
 const { getCommand, listCommandsForClient } = require('./src/commands');
 const { createPlatform } = require('./src/platform');
 const { createExecutor } = require('./src/executor');
@@ -76,10 +78,6 @@ function httpStatusForCode(code) {
         case 'QUEUE_BUSY':
         case 'RATE_LIMITED':
             return 429;
-        case 'TARGET_NOT_FOUND':
-            return 503;
-        case 'FOCUS_FAILED':
-            return 409;
         case 'UNKNOWN_COMMAND':
         case 'INVALID_COMMAND':
         case 'BAD_REQUEST':
@@ -184,7 +182,7 @@ function createReceiver(options) {
                 focused: target.focused === true
             };
         } catch (error) {
-            log('[target] Could not inspect windows: ' + (error && error.message ? error.message : error));
+            log('[status] Could not inspect the foreground window: ' + (error && error.message ? error.message : error));
             return { detected: false, title: '', process: '', minimized: false, focused: false };
         }
     }
@@ -222,8 +220,8 @@ function createReceiver(options) {
         };
 
         if (result.ok) {
-            log('[cmd] ' + command.id + ' (' + command.shortcut + ') -> ' +
-                (target.detected ? (target.process || 'target window') : 'no target window') +
+            log('[cmd] ' + command.id + ' (' + command.shortcut + ') -> active window' +
+                (target.detected && target.process ? ' (' + target.process + ')' : '') +
                 ' [' + (Date.now() - startedAt) + 'ms]');
         } else {
             result.code = execution.code || 'INJECTION_FAILED';
@@ -714,8 +712,7 @@ function printStartup(config, platform, port) {
         '   [Windows SendInput active]'));
     console.log(' Pairing PIN: ' + config.pin);
     console.log(' Config file: ' + config.configPath + (config.configFileExists ? '' : ' (not found; using defaults)'));
-    console.log(' Target:      window title /' + config.targetWindowTitle + '/i' +
-        (config.targetProcess ? '  +  process /' + config.targetProcess + '/i' : '  +  any process'));
+    console.log(' Target:      currently active foreground window (global; no Emby/browser targeting)');
     console.log('');
 
     if (lanUrls.length === 0) {
@@ -736,7 +733,10 @@ function printStartup(config, platform, port) {
         console.log('          Set "bind": "0.0.0.0" in receiver/config.json to allow LAN access.');
     }
     if (!platform.dryRun) {
-        console.log(' Tip: if the phone cannot connect, allow Node.js on Private networks in Windows Firewall.');
+        const launcherName = isPackagedExecutable() ?
+            process.execPath.replace(/^.*[\\/]/, '') : 'Node.js';
+        console.log(' Keys are sent to whichever window is active on the PC when you press a button.');
+        console.log(' Tip: if the phone cannot connect, allow ' + launcherName + ' on Private networks in Windows Firewall.');
     }
     console.log(line);
 }
@@ -796,6 +796,7 @@ if (require.main === module) {
 module.exports = {
     createReceiver: createReceiver,
     startReceiver: startReceiver,
+    main: main,
     SERVICE_NAME: SERVICE_NAME,
     VERSION: VERSION
 };

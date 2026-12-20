@@ -170,19 +170,27 @@ test('client command catalog exposes labels and shortcuts only', () => {
     assert.equal(getCommand('rm -rf /'), null);
 });
 
-test('config validation rejects unsafe or broken settings', () => {
+test('config validation rejects unsafe or broken settings and ignores legacy target fields', () => {
     const valid = validateConfig({
         bind: '0.0.0.0', port: '8765', pin: '1234',
-        targetWindowTitle: 'Emby', targetProcess: ''
+        // Old config files may still contain these; they must be ignored rather
+        // than re-enabling Emby window matching or focus requirements.
+        targetWindowTitle: 'Emby', targetProcess: '(chrome|msedge)\\.exe'
     });
     assert.equal(valid.port, 8765);
-    assert.equal(valid.targetProcess, '');
+    assert.equal(valid.bind, '0.0.0.0');
+    assert.equal(valid.pin, '1234');
+    assert.equal(valid.targetWindowTitle, undefined);
+    assert.equal(valid.targetProcess, undefined);
+
+    // Even invalid regex-looking legacy values must not break startup now that
+    // no window-title or process matching is performed.
+    assert.equal(validateConfig({ pin: '1234', targetWindowTitle: '[' }).targetWindowTitle, undefined);
+    assert.equal(validateConfig({ pin: '1234', targetProcess: '(' }).targetProcess, undefined);
 
     assert.throws(() => validateConfig({ pin: '' }), /pin/);
     assert.throws(() => validateConfig({ port: 70000 }), /port/);
     assert.throws(() => validateConfig({ port: 'abc' }), /port/);
-    assert.throws(() => validateConfig({ pin: '1234', targetWindowTitle: '[' }), /targetWindowTitle/);
-    assert.throws(() => validateConfig({ pin: '1234', targetProcess: '(' }), /targetProcess/);
 });
 
 test('LAN access guard allows only loopback/private addresses', () => {
