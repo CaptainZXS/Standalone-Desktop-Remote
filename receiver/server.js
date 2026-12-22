@@ -36,6 +36,7 @@ const {
     isAllowedOrigin,
     getLanUrls
 } = require('./src/network');
+const { createDiscoveryResponder, DISCOVERY_PORT } = require('./src/discovery');
 
 const SERVICE_NAME = 'media-remote-receiver';
 const VERSION = pkg.version || '1.0.0';
@@ -325,6 +326,25 @@ function createReceiver(options) {
     let monitorTimer = null;
     let monitorBusy = false;
     let closingPromise = null;
+    let discovery = null;
+    let discoveryClosing = Promise.resolve();
+
+    function attachDiscovery(responder) {
+        discovery = responder || null;
+        return discovery;
+    }
+
+    function closeDiscovery() {
+        if (!discovery) return discoveryClosing;
+        const responder = discovery;
+        discovery = null;
+        try {
+            discoveryClosing = Promise.resolve(responder.close()).catch(function () { /* ignore */ });
+        } catch (error) {
+            discoveryClosing = Promise.resolve();
+        }
+        return discoveryClosing;
+    }
 
     function sendJson(ws, payload) {
         if (!ws || ws.readyState !== WebSocket.OPEN) return false;
@@ -443,6 +463,7 @@ function createReceiver(options) {
                 type: 'ready',
                 service: SERVICE_NAME,
                 version: version,
+                dryRun: platform.dryRun === true,
                 target: target,
                 commands: commandsCatalog
             });
@@ -536,7 +557,8 @@ function createReceiver(options) {
             type: 'hello',
             service: SERVICE_NAME,
             version: version,
-            pinRequired: true
+            pinRequired: true,
+            dryRun: platform.dryRun === true
         });
 
         let chain = Promise.resolve();
@@ -615,6 +637,7 @@ function createReceiver(options) {
         closingPromise = new Promise(function (resolve) {
             stopMonitor();
             clearInterval(heartbeatTimer);
+            closeDiscovery();
 
             for (const ws of clients) {
                 try {
@@ -637,6 +660,8 @@ function createReceiver(options) {
                 Promise.resolve()
                     .then(function () { return executor.whenIdle(); })
                     .then(function () { return platform.shutdown(); })
+                    .catch(function () { /* ignore */ })
+                    .then(function () { return discoveryClosing; })
                     .catch(function () { /* ignore */ })
                     .then(function () { resolve(); });
             }
@@ -680,12 +705,21 @@ function createReceiver(options) {
         platform: platform,
         executor: executor,
         version: version,
+        log: log,
         close: close,
+        attachDiscovery: attachDiscovery,
+        discoveryPort: null,
         _clients: clients
     };
 }
 
+function isLoopbackBind(bind) {
+    const value = typeof bind === 'string' ? bind.trim().toLowerCase() : '';
+    return value === '127.0.0.1' || value === '::1' || value === 'localhost';
+}
+
 function startReceiver(options) {
+    options = options || {};
     const receiver = createReceiver(options);
     return new Promise(function (resolve, reject) {
         function onError(error) {
@@ -695,12 +729,34 @@ function startReceiver(options) {
         receiver.server.once('error', onError);
         receiver.server.listen(receiver.config.port, receiver.config.bind, function () {
             receiver.server.removeListener('error', onError);
-            resolve(receiver);
+
+            if (options.discovery === false || isLoopbackBind(receiver.config.bind)) {
+                resolve(receiver);
+                return;
+            }
+
+            const responder = createDiscoveryResponder({
+                port: receiver.server.address().port,
+                pin: receiver.config.pin,
+                version: receiver.version,
+                platform: process.platform,
+                dryRun: receiver.platform.dryRun === true,
+                service: SERVICE_NAME,
+                discoveryPort: options.discoveryPort,
+                log: receiver.log
+            });
+            receiver.attachDiscovery(responder);
+            responder.start().then(function (discoveryPort) {
+                receiver.discoveryPort = discoveryPort;
+                resolve(receiver);
+            }, function () {
+                resolve(receiver);
+            });
         });
     });
 }
 
-function printStartup(config, platform, port) {
+function printStartup(config, platform, port, discoveryPort) {
     const lanUrls = getLanUrls(port);
     const line = '============================================================';
     console.log(line);
@@ -710,6 +766,9 @@ function printStartup(config, platform, port) {
     console.log(' Listening:   ' + config.bind + ':' + port + (platform.dryRun ?
         '   [DRY RUN: no real keys will be injected]' :
         '   [Windows SendInput active]'));
+    console.log(' Discovery:   ' + (discoveryPort ?
+        'UDP ' + discoveryPort + '   [the Android app scans for this receiver automatically]' :
+        'disabled (loopback bind or UDP ' + DISCOVERY_PORT + ' unavailable)'));
     console.log(' Pairing PIN: ' + config.pin);
     console.log(' Config file: ' + config.configPath + (config.configFileExists ? '' : ' (not found; using defaults)'));
     console.log(' Target:      currently active foreground window (global; no Emby/browser targeting)');
@@ -718,12 +777,12 @@ function printStartup(config, platform, port) {
     if (lanUrls.length === 0) {
         console.log(' No LAN IPv4 address was found. Connect this PC to Wi-Fi or Ethernet.');
     } else {
-        console.log(' On the Android phone, open Media Remote and enter:');
+        console.log(' On the Android phone, open Media Remote. It scans the LAN and connects automatically.');
+        console.log(' (Fallback / diagnostics: the PC addresses and PIN are below.)');
         lanUrls.forEach(function (entry) {
             console.log('   PC address: ' + entry.address + '    Port: ' + port + '    PIN: ' + config.pin);
             console.log('     (interface: ' + entry.interface + ', receiver URL: ' + entry.url + ')');
         });
-        console.log('   You can also paste this URL into the PC address box: ' + lanUrls[0].url);
     }
 
     console.log('');
@@ -736,7 +795,8 @@ function printStartup(config, platform, port) {
         const launcherName = isPackagedExecutable() ?
             process.execPath.replace(/^.*[\\/]/, '') : 'Node.js';
         console.log(' Keys are sent to whichever window is active on the PC when you press a button.');
-        console.log(' Tip: if the phone cannot connect, allow ' + launcherName + ' on Private networks in Windows Firewall.');
+        console.log(' Tip: if the phone cannot connect, allow ' + launcherName + ' on Private networks in Windows Firewall');
+        console.log('      for TCP ' + port + ' and UDP ' + DISCOVERY_PORT + ' (discovery).');
     }
     console.log(line);
 }
@@ -759,7 +819,7 @@ async function main() {
         return;
     }
 
-    printStartup(config, platform, receiver.server.address().port);
+    printStartup(config, platform, receiver.server.address().port, receiver.discoveryPort);
 
     let shuttingDown = false;
     async function shutdown(signal) {

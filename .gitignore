@@ -10,3 +10,8 @@ captures/
 node_modules/
 npm-debug.log*
 *.log
+keystore.properties
+keystore/
+*.jks
+*.keystore
+build-cache/

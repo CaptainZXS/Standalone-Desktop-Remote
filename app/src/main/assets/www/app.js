@@ -1,24 +1,24 @@
 /* Media Remote — WebView remote UI logic.
  *
- * The UI is deliberately framework-free: it opens one WebSocket to the Windows
- * key-injection receiver, authenticates with the pairing PIN, sends whitelisted
- * command IDs and renders the receiver's result. The actual key bindings live in
- * receiver/src/commands.js; the receiver sends their display names on connect so
- * the hints here follow any future remapping automatically.
+ * The UI is deliberately framework-free. The Android shell scans the local
+ * network for the receiver (UDP discovery exposed through the AndroidRemote
+ * bridge), the app connects to the discovered WebSocket, sends whitelisted
+ * command IDs and renders the receiver's result. The actual key bindings live
+ * in receiver/src/commands.js; the receiver sends their display names on
+ * connect so the hints here follow any future remapping automatically.
  */
 (function () {
     'use strict';
 
     var STORAGE_KEY = 'mediaRemote.connection.v1';
     var DEFAULT_PORT = 8765;
-    var DEFAULT_PIN = '1234';
     var CONNECT_TIMEOUT_MS = 7500;
     var COMMAND_TIMEOUT_MS = 5000;
     var REPEAT_DELAY_MS = 420;
     var REPEAT_INTERVAL_MS = 150;
     var MAX_PENDING = 24;
-    var RETRY_BASE_MS = 750;
-    var RETRY_MAX_MS = 8000;
+    var DISCOVERY_FALLBACK_MS = 4500;
+    var DISCOVERY_RETRY_MS = 1600;
 
     // UI-side metadata only (labels, fallback hints, toast text). No key codes here.
     // The receiver is the single source of truth for actual keyboard shortcuts.
@@ -45,13 +45,11 @@
     };
 
     var ERROR_TEXT = {
-        TARGET_NOT_FOUND: 'Emby window not found — open Emby on your PC.',
-        FOCUS_FAILED: 'Could not focus Emby — click its window once on the PC, then retry.',
         INJECTION_FAILED: 'Windows rejected the key input. Try again.',
         QUEUE_BUSY: 'Too many commands at once — slow down.',
         RATE_LIMITED: 'Too many commands — wait a moment.',
-        AUTH_REQUIRED: 'Pairing required — reconnect from connection settings.',
-        AUTH_FAILED: 'PIN rejected — open connection settings.',
+        AUTH_REQUIRED: 'Pairing required — scanning for the receiver again.',
+        AUTH_FAILED: 'Receiver rejected pairing — scanning again.',
         UNKNOWN_COMMAND: 'That control is not enabled on the receiver.',
         BAD_REQUEST: 'The receiver could not read that command.'
     };
@@ -61,27 +59,23 @@
         ws: null,
         wsState: 'offline', // offline | connecting | connected
         authenticated: false,
-        manualDisconnect: false,
         authFailed: false,
-        formConnecting: false,
-        reconnectTimer: null,
-        reconnectAttempt: 0,
         connectTimeout: null,
         pending: new Map(),
         sequence: 0,
         target: null,
         receiverCommands: null,
         receiverVersion: '',
+        receiverDryRun: false,
         lastConnectError: '',
-        sheetOpen: false,
-        sheetHideTimer: null,
-        overlayOpen: false,
         toastTimer: null,
-        testTimer: null,
         statusSpinnerTimer: null,
         statusRequested: false,
         lastErrorCode: '',
-        lastErrorAt: 0
+        lastErrorAt: 0,
+        scanning: false,
+        scanFallbackTimer: null,
+        scanRetryTimer: null
     };
 
     var el = {};
@@ -91,7 +85,7 @@
     // ---------------------------------------------------------------------
 
     function loadConfig() {
-        var fallback = { host: '', port: DEFAULT_PORT, pin: DEFAULT_PIN };
+        var fallback = { host: '', port: DEFAULT_PORT, pin: '' };
         try {
             var raw = window.localStorage.getItem(STORAGE_KEY);
             if (!raw) return fallback;
@@ -99,7 +93,7 @@
             if (!parsed || typeof parsed !== 'object') return fallback;
             var host = typeof parsed.host === 'string' ? parsed.host.trim() : '';
             var port = Number(parsed.port);
-            var pin = typeof parsed.pin === 'string' && parsed.pin.length > 0 ? parsed.pin : DEFAULT_PIN;
+            var pin = typeof parsed.pin === 'string' ? parsed.pin : '';
             if (!host) return fallback;
             if (!isFinite(port) || port < 1 || port > 65535) port = DEFAULT_PORT;
             return { host: host, port: Math.floor(port), pin: pin };
@@ -129,88 +123,12 @@
         return formatHostForUrl(cfg.host) + ':' + cfg.port;
     }
 
-    function parseConnectionInput(rawHost, rawPort, rawPin) {
-        var host = String(rawHost == null ? '' : rawHost).trim();
-        var portText = String(rawPort == null ? '' : rawPort).trim();
-        var pin = String(rawPin == null ? '' : rawPin).trim();
-
-        if (!host) {
-            return { ok: false, field: 'host', message: 'Enter your PC\'s LAN address, for example 192.168.0.110.' };
-        }
-
-        // Accept a pasted full URL such as http://192.168.0.110:8765 as well as host:port.
-        if (/^[a-z][a-z0-9+.-]*:\/\//i.test(host)) {
-            var parsedUrl;
-            try {
-                parsedUrl = new URL(host);
-            } catch (e) {
-                return { ok: false, field: 'host', message: 'That address is not valid. Use an address like 192.168.0.110.' };
-            }
-            if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:' &&
-                parsedUrl.protocol !== 'ws:' && parsedUrl.protocol !== 'wss:') {
-                return { ok: false, field: 'host', message: 'Use the receiver\'s http:// LAN address, not another link type.' };
-            }
-            if (!parsedUrl.hostname) {
-                return { ok: false, field: 'host', message: 'The address is missing a PC name or IP.' };
-            }
-            host = parsedUrl.hostname;
-            if (parsedUrl.port) portText = parsedUrl.port;
-        } else {
-            // Allow pasted "host:port", keeping bare IPv6 addresses intact.
-            host = host.replace(/\/.*$/, '');
-            if (host.charAt(0) === '[') {
-                var bracketMatch = host.match(/^\[([^\]]+)\](?::(\d{1,5}))?$/);
-                if (!bracketMatch) {
-                    return { ok: false, field: 'host', message: 'That IPv6 address is not valid.' };
-                }
-                host = bracketMatch[1];
-                if (bracketMatch[2]) portText = bracketMatch[2];
-            } else if ((host.match(/:/g) || []).length === 1) {
-                var colon = host.lastIndexOf(':');
-                var afterColon = host.slice(colon + 1);
-                if (/^\d{1,5}$/.test(afterColon)) {
-                    host = host.slice(0, colon);
-                    portText = afterColon;
-                } else {
-                    return { ok: false, field: 'host', message: 'Use only the PC address here; put the port in the Port field.' };
-                }
-            }
-        }
-
-        host = host.replace(/^\[|\]$/g, '').trim();
-
-        if (!host || /[\s/@?#[\]\\]/.test(host)) {
-            return { ok: false, field: 'host', message: 'Enter a LAN IP or hostname, for example 192.168.0.110.' };
-        }
-        if (!/^[A-Za-z0-9.:_-]+$/.test(host) || /^[.:-]+$/.test(host)) {
-            return { ok: false, field: 'host', message: 'That PC address contains unsupported characters.' };
-        }
-
-        var port = Number(portText || DEFAULT_PORT);
-        if (!isFinite(port) || Math.floor(port) !== port || port < 1 || port > 65535) {
-            return { ok: false, field: 'port', message: 'Enter a port between 1 and 65535 (default 8765).' };
-        }
-
-        if (!pin) {
-            return { ok: false, field: 'pin', message: 'Enter the pairing PIN shown by the receiver. The default is 1234.' };
-        }
-        if (pin.length > 64) {
-            return { ok: false, field: 'pin', message: 'The PIN is too long.' };
-        }
-
-        return { ok: true, config: { host: host, port: port, pin: pin } };
-    }
-
     // ---------------------------------------------------------------------
     // Connection lifecycle
     // ---------------------------------------------------------------------
 
     function socketUrl(cfg) {
         return 'ws://' + formatHostForUrl(cfg.host) + ':' + cfg.port + '/ws';
-    }
-
-    function healthUrl(cfg) {
-        return 'http://' + formatHostForUrl(cfg.host) + ':' + cfg.port + '/api/health';
     }
 
     function isConnected() {
@@ -236,24 +154,27 @@
         state.pending.clear();
     }
 
+    function clearScanTimers() {
+        state.scanFallbackTimer = clearTimer(state.scanFallbackTimer);
+        state.scanRetryTimer = clearTimer(state.scanRetryTimer);
+    }
+
     function connect(options) {
         options = options || {};
         var cfg = state.config;
 
-        if (!cfg || !cfg.host) {
+        if (!cfg || !cfg.host || !cfg.pin) {
+            startDiscovery();
             updateUI();
             return;
         }
 
-        if (state.reconnectTimer) {
-            state.reconnectTimer = clearTimer(state.reconnectTimer);
-        }
         clearConnectTimeout();
+        clearScanTimers();
+        state.scanning = false;
 
         if (options.reset) {
             state.authFailed = false;
-            state.manualDisconnect = false;
-            state.reconnectAttempt = 0;
             state.lastConnectError = '';
         }
 
@@ -285,13 +206,9 @@
             ws = new WebSocket(socketUrl(cfg));
         } catch (e) {
             state.wsState = 'offline';
-            state.lastConnectError = 'Invalid PC address';
-            if (state.formConnecting) {
-                setFormBusy(false);
-                showTestResult('error', 'The receiver address is not valid. Check the PC address and port.');
-            }
+            state.lastConnectError = 'Invalid receiver address';
             updateUI();
-            scheduleReconnect();
+            scheduleScan(DISCOVERY_RETRY_MS);
             return;
         }
 
@@ -300,10 +217,6 @@
         state.connectTimeout = window.setTimeout(function () {
             if (state.ws !== ws || state.authenticated) return;
             state.lastConnectError = 'Connection timed out';
-            if (state.formConnecting) {
-                setFormBusy(false);
-                showTestResult('error', 'Connection timed out. Check that the receiver is running and both devices are on the same Wi-Fi.');
-            }
             try {
                 ws.close();
             } catch (e) {
@@ -318,7 +231,7 @@
                     type: 'auth',
                     pin: cfg.pin,
                     client: 'android-webview',
-                    version: '1.0.0'
+                    version: '1.1.0'
                 }));
             } catch (e) {
                 try { ws.close(); } catch (closeError) { /* ignore */ }
@@ -358,66 +271,72 @@
 
         if (state.authFailed) {
             state.wsState = 'error';
-            state.manualDisconnect = true;
-            state.lastConnectError = 'PIN rejected';
+            state.lastConnectError = 'Pairing rejected';
+            scheduleScan(500);
         } else {
             state.wsState = 'offline';
             if (!state.lastConnectError) state.lastConnectError = 'PC unreachable';
-        }
-
-        if (state.formConnecting) {
-            setFormBusy(false);
-            if (!state.authFailed) {
-                showTestResult('error', 'Could not connect. Check the PC address, port, and that the receiver is running.');
-            }
-        }
-
-        if (!state.manualDisconnect && !state.authFailed) {
-            scheduleReconnect();
+            scheduleScan(900);
         }
         updateUI();
     }
 
-    function scheduleReconnect() {
-        if (state.manualDisconnect || state.authFailed || !state.config.host) return;
-        if (state.reconnectTimer) return;
+    // ---------------------------------------------------------------------
+    // LAN discovery (performed by the native Android shell)
+    // ---------------------------------------------------------------------
 
-        var exponent = Math.min(state.reconnectAttempt, 4);
-        var base = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * Math.pow(2, exponent));
-        var delay = Math.round(base + Math.random() * 250);
-        state.reconnectAttempt = Math.min(state.reconnectAttempt + 1, 6);
-        state.reconnectTimer = window.setTimeout(function () {
-            state.reconnectTimer = null;
-            connect();
-        }, delay);
-        updateUI();
-    }
+    function startDiscovery() {
+        if (state.scanning || isConnected() || state.wsState === 'connecting') return;
 
-    function reconnectNow() {
-        if (!state.config.host) {
-            openSheet();
+        var bridge = window.AndroidRemote;
+        if (!bridge || typeof bridge.startDiscovery !== 'function') {
+            state.lastConnectError = 'LAN scan unavailable';
+            updateUI();
             return;
         }
-        if (state.authFailed) {
-            openSheet();
-            return;
-        }
-        state.manualDisconnect = false;
+
+        state.scanRetryTimer = clearTimer(state.scanRetryTimer);
+        state.scanFallbackTimer = clearTimer(state.scanFallbackTimer);
+        state.scanning = true;
         state.lastConnectError = '';
-        state.reconnectAttempt = 0;
-        if (state.reconnectTimer) state.reconnectTimer = clearTimer(state.reconnectTimer);
-        connect({ reset: true });
+        updateUI();
+
+        try {
+            bridge.startDiscovery();
+        } catch (e) {
+            state.scanning = false;
+            state.lastConnectError = 'LAN scan failed';
+            updateUI();
+            scheduleScan(DISCOVERY_RETRY_MS);
+            return;
+        }
+
+        // If the native shell never answers, retry instead of staying "Scanning" forever.
+        state.scanFallbackTimer = window.setTimeout(function () {
+            state.scanFallbackTimer = null;
+            if (!state.scanning) return;
+            state.scanning = false;
+            state.lastConnectError = 'No receiver found';
+            updateUI();
+            scheduleScan(DISCOVERY_RETRY_MS);
+        }, DISCOVERY_FALLBACK_MS);
     }
 
-    function disconnect(showFeedback) {
-        state.manualDisconnect = true;
+    function scheduleScan(delay) {
+        if (state.scanRetryTimer || state.scanFallbackTimer || state.scanning || isConnected()) return;
+        if (state.wsState === 'connecting') return;
+        state.scanRetryTimer = window.setTimeout(function () {
+            state.scanRetryTimer = null;
+            startDiscovery();
+        }, delay == null ? DISCOVERY_RETRY_MS : delay);
+        updateUI();
+    }
+
+    function rescanNow() {
         state.authFailed = false;
-        state.formConnecting = false;
-        state.reconnectAttempt = 0;
         state.lastConnectError = '';
-        if (state.reconnectTimer) state.reconnectTimer = clearTimer(state.reconnectTimer);
-        clearConnectTimeout();
-        clearPending();
+        clearScanTimers();
+        state.scanning = false;
 
         var ws = state.ws;
         if (ws) {
@@ -427,22 +346,92 @@
             ws.onerror = null;
             ws.onclose = null;
             try {
-                ws.close(1000, 'client disconnect');
+                ws.close(1000, 'rescan');
             } catch (e) {
                 // Already closed.
             }
         }
 
+        clearConnectTimeout();
+        clearPending();
         state.authenticated = false;
-        state.wsState = 'offline';
         state.target = null;
-        setFormBusy(false);
-        stopStatusSpinner();
-        updateUI();
+        state.wsState = 'offline';
+        startDiscovery();
+    }
 
-        if (showFeedback) {
-            showToast('Disconnected from PC', 'info', 1300);
+    function pickReceiver(list) {
+        var valid = [];
+        for (var i = 0; i < list.length; i++) {
+            var item = list[i];
+            if (!item || typeof item !== 'object') continue;
+            var host = typeof item.host === 'string' ? item.host.trim() : '';
+            var port = Number(item.port);
+            if (!host || !isFinite(port) || port < 1 || port > 65535) continue;
+            valid.push(item);
         }
+        if (valid.length === 0) return null;
+
+        // Prefer the receiver this app was last connected to.
+        if (state.config && state.config.host) {
+            for (var j = 0; j < valid.length; j++) {
+                if (valid[j].host === state.config.host &&
+                    Number(valid[j].port) === state.config.port) {
+                    return valid[j];
+                }
+            }
+        }
+        // Otherwise prefer a real (non dry-run) receiver.
+        for (var k = 0; k < valid.length; k++) {
+            if (valid[k].dryRun !== true) return valid[k];
+        }
+        return valid[0];
+    }
+
+    function finishDiscovery(raw) {
+        state.scanFallbackTimer = clearTimer(state.scanFallbackTimer);
+        state.scanning = false;
+
+        var list = [];
+        try {
+            var parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+            if (Array.isArray(parsed)) list = parsed;
+        } catch (e) {
+            list = [];
+        }
+
+        var chosen = pickReceiver(list);
+        if (!chosen) {
+            state.lastConnectError = 'No receiver found';
+            updateUI();
+            scheduleScan(DISCOVERY_RETRY_MS);
+            return;
+        }
+
+        var host = typeof chosen.host === 'string' ? chosen.host.trim() : '';
+        var port = Number(chosen.port);
+        var pin = typeof chosen.pin === 'string' ? chosen.pin : '';
+        if (!host || !isFinite(port) || port < 1 || port > 65535 || !pin) {
+            state.lastConnectError = 'No receiver found';
+            updateUI();
+            scheduleScan(DISCOVERY_RETRY_MS);
+            return;
+        }
+
+        var previous = state.config || {};
+        var same = previous.host === host && previous.port === Math.floor(port) && previous.pin === pin;
+
+        state.config = { host: host, port: Math.floor(port), pin: pin };
+        state.receiverDryRun = chosen.dryRun === true;
+        persistConfig();
+        state.authFailed = false;
+        state.lastConnectError = '';
+
+        if (same && (state.wsState === 'connecting' || isConnected())) {
+            updateUI();
+            return;
+        }
+        connect({ reset: true });
     }
 
     // ---------------------------------------------------------------------
@@ -462,25 +451,25 @@
     function handleMessage(message, ws) {
         if (message.type === 'ready') {
             clearConnectTimeout();
+            clearScanTimers();
+            state.scanning = false;
             state.authenticated = true;
             state.wsState = 'connected';
             state.authFailed = false;
-            state.manualDisconnect = false;
-            state.reconnectAttempt = 0;
             state.lastConnectError = '';
             state.receiverVersion = typeof message.version === 'string' ? message.version : '';
+            state.receiverDryRun = message.dryRun === true;
             state.target = normalizeTarget(message.target);
             if (message.commands && typeof message.commands === 'object') {
                 applyReceiverCommands(message.commands);
             }
 
-            if (state.formConnecting) {
-                setFormBusy(false);
-                hideTestResult();
-                closeSheet();
-            }
             updateUI();
-            showToast('Connected to PC', 'ok', 1000);
+            if (state.receiverDryRun) {
+                showToast('Receiver is in DRY-RUN mode — keys will not reach Windows.', 'error', 2600);
+            } else {
+                showToast('Connected to PC', 'ok', 1000);
+            }
             return;
         }
 
@@ -501,20 +490,17 @@
             if (message.code === 'AUTH_FAILED') {
                 clearConnectTimeout();
                 state.authFailed = true;
-                state.manualDisconnect = true;
                 state.authenticated = false;
                 state.wsState = 'error';
-                state.lastConnectError = 'PIN rejected';
-                if (state.formConnecting) {
-                    setFormBusy(false);
-                    showTestResult('error', 'PIN rejected. Check the PIN in receiver/config.json on your PC.');
-                }
+                state.lastConnectError = 'Pairing rejected';
                 updateUI();
-                showToast('PIN rejected — open connection settings.', 'error', 2200);
+                showToast('Receiver rejected pairing — scanning again.', 'error', 2200);
+                try { ws.close(); } catch (e) { /* ignore */ }
                 return;
             }
             if (message.code === 'AUTH_REQUIRED') {
-                reconnectNow();
+                try { ws.close(); } catch (e) { /* ignore */ }
+                scheduleScan(500);
                 return;
             }
             showToast(typeof message.message === 'string' ? message.message : 'Receiver error.', 'error', 2200);
@@ -591,12 +577,13 @@
         if (!meta) return;
 
         if (!isConnected()) {
-            if (!state.config.host) {
-                openSheet();
-            } else if (state.authFailed) {
-                openSheet();
+            if (state.wsState === 'connecting') {
+                showToast('Connecting to PC…', 'info', 1200);
+            } else if (state.scanning) {
+                showToast('Scanning for receiver on your PC…', 'info', 1400);
             } else {
-                showToast('Not connected to PC — tap the status pill to reconnect.', 'error', 1900);
+                startDiscovery();
+                showToast('Scanning for receiver on your PC…', 'info', 1400);
             }
             return;
         }
@@ -641,7 +628,7 @@
 
     function requestStatus() {
         if (!isConnected()) {
-            reconnectNow();
+            rescanNow();
             return;
         }
         if (state.statusRequested) return;
@@ -688,33 +675,32 @@
         if (state.wsState === 'connected') {
             pillState = 'connected';
             pillLabel = 'Connected';
-            pillAria = 'Connection status: Connected to PC. Tap for connection settings.';
+            pillAria = 'Connection status: Connected to PC. Tap to refresh status.';
 
             if (state.target && state.target.detected) {
                 targetState = 'ready';
                 if (state.target.minimized) {
-                    targetText = 'Emby window minimized — commands will restore it';
+                    targetText = 'Active PC window minimized';
                 } else if (state.target.process) {
-                    targetText = 'Emby window detected · ' + state.target.process;
+                    targetText = 'Active PC window · ' + state.target.process;
                 } else {
-                    targetText = 'Emby window detected';
+                    targetText = 'Active PC window detected';
                 }
                 targetTitle = [state.target.title, state.target.process].filter(Boolean).join(' — ');
             } else if (state.target) {
                 targetState = 'warning';
-                targetText = 'Emby window not found — open it on your PC';
-                targetTitle = 'The receiver could not find the configured Emby browser window.';
+                targetText = 'No active PC window reported — commands still work';
+                targetTitle = 'The receiver did not report a foreground window.';
             } else {
                 targetState = 'warning';
-                targetText = 'Checking for the Emby window…';
+                targetText = 'Checking the active PC window…';
             }
-        } else if (state.authFailed || state.wsState === 'error') {
-            pillState = 'error';
-            pillLabel = 'PIN error';
-            pillAria = 'Connection status: PIN rejected. Tap to open connection settings.';
-            targetState = 'error';
-            targetText = 'PIN rejected — open connection settings';
-            targetTitle = 'The receiver rejected the saved pairing PIN.';
+
+            if (state.receiverDryRun) {
+                targetState = 'warning';
+                targetText = 'Receiver is in DRY-RUN mode — keys will not reach Windows';
+                targetTitle = 'Restart the receiver without --dry-run on the PC.';
+            }
         } else if (state.wsState === 'connecting') {
             pillState = 'connecting';
             pillLabel = 'Linking';
@@ -722,17 +708,29 @@
             targetState = 'connecting';
             targetText = address ? 'Connecting to ' + address + '…' : 'Connecting…';
             targetTitle = targetText;
+        } else if (state.scanning) {
+            pillState = 'connecting';
+            pillLabel = 'Scanning';
+            pillAria = 'Connection status: Scanning for the receiver on the local network.';
+            targetState = 'connecting';
+            targetText = 'Scanning for receiver on your PC…';
+            targetTitle = targetText;
+        } else if (state.authFailed) {
+            pillState = 'error';
+            pillLabel = 'Pairing';
+            pillAria = 'Connection status: Pairing rejected. Tap to scan again.';
+            targetState = 'error';
+            targetText = 'Receiver rejected pairing — scanning again…';
+            targetTitle = 'The receiver rejected the pairing PIN. The app will rescan.';
         } else {
             pillState = 'offline';
             pillLabel = 'Offline';
-            pillAria = 'Connection status: Offline. Tap to reconnect.';
+            pillAria = 'Connection status: Offline. Tap to scan for the receiver.';
             targetState = 'offline';
             if (!state.config.host) {
-                targetText = 'Set up your PC connection';
-            } else if (state.manualDisconnect) {
-                targetText = 'Disconnected · tap the status pill to reconnect';
-            } else if (state.reconnectTimer) {
-                targetText = 'PC unreachable — retrying ' + address;
+                targetText = 'Looking for the receiver on your PC…';
+            } else if (state.lastConnectError) {
+                targetText = 'Receiver not found — tap to scan again';
             } else {
                 targetText = 'Not connected · ' + address;
             }
@@ -750,19 +748,6 @@
         } else {
             el.targetBar.removeAttribute('title');
         }
-
-        if (el.disconnectBtn) {
-            el.disconnectBtn.disabled = !state.config.host;
-        }
-        if (el.receiverMeta) {
-            if (state.wsState === 'connected') {
-                el.receiverMeta.textContent = state.receiverVersion ? 'Receiver v' + state.receiverVersion : 'Receiver connected';
-            } else if (state.config.host) {
-                el.receiverMeta.textContent = 'Saved ' + address;
-            } else {
-                el.receiverMeta.textContent = '';
-            }
-        }
     }
 
     function showToast(text, kind, duration) {
@@ -775,205 +760,6 @@
             el.toast.classList.remove('is-visible');
             state.toastTimer = null;
         }, duration || 1400);
-    }
-
-    // ---------------------------------------------------------------------
-    // Sheet + form
-    // ---------------------------------------------------------------------
-
-    function setOverlayBridge(open) {
-        state.overlayOpen = open;
-        try {
-            if (window.AndroidRemote && typeof window.AndroidRemote.setOverlayOpen === 'function') {
-                window.AndroidRemote.setOverlayOpen(open);
-            }
-        } catch (e) {
-            // Running in a plain browser rather than the Android shell.
-        }
-    }
-
-    function openSheet() {
-        if (state.sheetOpen) return;
-        if (state.sheetHideTimer) {
-            state.sheetHideTimer = clearTimer(state.sheetHideTimer);
-        }
-
-        el.hostInput.value = state.config.host || '';
-        el.portInput.value = String(state.config.port || DEFAULT_PORT);
-        el.pinInput.value = state.config.pin || DEFAULT_PIN;
-        hideTestResult();
-        if (!state.formConnecting) setFormBusy(false);
-
-        el.sheetBackdrop.hidden = false;
-        state.sheetOpen = true;
-        document.body.classList.add('sheet-open');
-        setOverlayBridge(true);
-
-        // Add the transition class on the next frame so the slide-in is visible.
-        window.requestAnimationFrame(function () {
-            if (state.sheetOpen) el.sheetBackdrop.classList.add('is-open');
-        });
-    }
-
-    function closeSheet() {
-        if (!state.sheetOpen) return;
-        state.sheetOpen = false;
-        el.sheetBackdrop.classList.remove('is-open');
-        document.body.classList.remove('sheet-open');
-        setOverlayBridge(false);
-
-        state.sheetHideTimer = window.setTimeout(function () {
-            state.sheetHideTimer = null;
-            if (!state.sheetOpen) el.sheetBackdrop.hidden = true;
-        }, 230);
-    }
-
-    function setFormBusy(busy, label) {
-        state.formConnecting = busy === true;
-        if (!el.connectBtn) return;
-        el.connectBtn.disabled = state.formConnecting;
-        el.testBtn.disabled = state.formConnecting;
-        el.connectBtn.textContent = state.formConnecting ? (label || 'Connecting…') : 'Save & connect';
-    }
-
-    function showTestResult(kind, text) {
-        if (!el.testResult) return;
-        el.testResult.hidden = false;
-        el.testResult.setAttribute('data-state', kind);
-        el.testResult.textContent = text;
-    }
-
-    function hideTestResult() {
-        if (!el.testResult) return;
-        el.testResult.hidden = true;
-        el.testResult.textContent = '';
-        el.testResult.removeAttribute('data-state');
-    }
-
-    function readForm() {
-        var parsed = parseConnectionInput(el.hostInput.value, el.portInput.value, el.pinInput.value);
-        if (parsed.ok) {
-            // Normalize visible fields so a pasted URL clearly maps to host + port.
-            el.hostInput.value = parsed.config.host;
-            el.portInput.value = String(parsed.config.port);
-        }
-        return parsed;
-    }
-
-    function onSubmitConnect(event) {
-        if (event) event.preventDefault();
-        var parsed = readForm();
-        if (!parsed.ok) {
-            showTestResult('error', parsed.message);
-            focusField(parsed.field);
-            return;
-        }
-
-        state.config = parsed.config;
-        persistConfig();
-        state.manualDisconnect = false;
-        state.authFailed = false;
-        state.lastConnectError = '';
-        state.reconnectAttempt = 0;
-        hideTestResult();
-        setFormBusy(true, 'Connecting…');
-        connect({ reset: true });
-    }
-
-    function focusField(field) {
-        var target = field === 'host' ? el.hostInput : field === 'port' ? el.portInput : el.pinInput;
-        if (target) {
-            try { target.focus(); } catch (e) { /* ignore */ }
-        }
-    }
-
-    function fetchJsonWithTimeout(url, timeoutMs) {
-        var controller = null;
-        if (typeof AbortController !== 'undefined') {
-            controller = new AbortController();
-        }
-        var timer = null;
-        var timeoutPromise = new Promise(function (resolve, reject) {
-            timer = window.setTimeout(function () {
-                if (controller) {
-                    try { controller.abort(); } catch (e) { /* ignore */ }
-                }
-                reject(new Error('timeout'));
-            }, timeoutMs);
-        });
-
-        var fetchPromise = fetch(url, {
-            method: 'GET',
-            cache: 'no-store',
-            signal: controller ? controller.signal : undefined
-        });
-
-        return Promise.race([fetchPromise, timeoutPromise]).then(function (response) {
-            return { response: response };
-        }, function (error) {
-            throw error;
-        }).then(function (result) {
-            if (timer) window.clearTimeout(timer);
-            return result.response;
-        }, function (error) {
-            if (timer) window.clearTimeout(timer);
-            throw error;
-        });
-    }
-
-    function testConnection() {
-        var parsed = readForm();
-        if (!parsed.ok) {
-            showTestResult('error', parsed.message);
-            focusField(parsed.field);
-            return;
-        }
-
-        if (state.testTimer) state.testTimer = clearTimer(state.testTimer);
-        hideTestResult();
-        el.testBtn.disabled = true;
-        el.testBtn.textContent = 'Testing…';
-        showTestResult('pending', 'Contacting the receiver at ' + formatAddress(parsed.config) + '…');
-
-        var cfg = parsed.config;
-
-        fetchJsonWithTimeout(healthUrl(cfg), 4000).then(function (response) {
-            if (!response.ok) {
-                if (response.status === 403) {
-                    throw new Error('forbidden');
-                }
-                throw new Error('http_' + response.status);
-            }
-            return response.json();
-        }).then(function (data) {
-            if (!data || data.ok !== true || data.service !== 'media-remote-receiver') {
-                throw new Error('not_receiver');
-            }
-            if (data.dryRun === true) {
-                showTestResult('error', 'Receiver reachable (v' + (data.version || '?') + '), but it is running in DRY-RUN mode. Keys will not reach Windows. Start it without --dry-run on the PC.');
-                return;
-            }
-            var targetLine = data.targetDetected === true ?
-                'Emby window detected.' :
-                'Receiver is up, but the Emby window is not open yet.';
-            showTestResult('ok', 'Receiver reachable' + (data.version ? ' (v' + data.version + ')' : '') + '. ' + targetLine + ' Tap Save & connect to pair.');
-        }).catch(function (error) {
-            var message;
-            if (error && error.message === 'timeout') {
-                message = 'No response from ' + formatAddress(cfg) + '. Check the receiver window and Wi-Fi.';
-            } else if (error && error.message === 'forbidden') {
-                message = 'The receiver refused this connection. Make sure the phone is on the same local network.';
-            } else if (error && error.message === 'not_receiver') {
-                message = 'That address answered, but it is not a Media Remote receiver.';
-            } else {
-                message = 'Could not reach ' + formatAddress(cfg) + '. Check the PC address, port, and that the receiver is running.';
-            }
-            showTestResult('error', message);
-        }).then(function () {
-            if (state.formConnecting) return;
-            el.testBtn.disabled = false;
-            el.testBtn.textContent = 'Test connection';
-        });
     }
 
     // ---------------------------------------------------------------------
@@ -1060,53 +846,35 @@
     }
 
     function bindUi() {
-        el.settingsBtn.addEventListener('click', openSheet);
+        el.scanBtn.addEventListener('click', rescanNow);
         el.statusPill.addEventListener('click', function () {
-            if (state.wsState === 'connected' || state.authFailed || !state.config.host) {
-                openSheet();
+            if (isConnected()) {
+                requestStatus();
             } else {
-                reconnectNow();
+                rescanNow();
             }
         });
-        el.closeSheetBtn.addEventListener('click', closeSheet);
-        el.sheetBackdrop.addEventListener('click', function (event) {
-            if (event.target === el.sheetBackdrop) closeSheet();
-        });
-        el.connectForm.addEventListener('submit', onSubmitConnect);
-        el.testBtn.addEventListener('click', testConnection);
-        el.disconnectBtn.addEventListener('click', function () {
-            disconnect(true);
-            closeSheet();
-        });
-        el.targetRefresh.addEventListener('click', requestStatus);
-
-        // Hide stale test feedback while editing the form.
-        [el.hostInput, el.portInput, el.pinInput].forEach(function (input) {
-            input.addEventListener('input', function () {
-                if (!el.testResult.hidden) hideTestResult();
-            });
-        });
-
-        document.addEventListener('keydown', function (event) {
-            if (event.key === 'Escape' && state.sheetOpen) {
-                closeSheet();
+        el.targetRefresh.addEventListener('click', function () {
+            if (isConnected()) {
+                requestStatus();
+            } else {
+                rescanNow();
             }
         });
+
+        // Called by MainActivity after a native UDP discovery scan completes.
+        window.__remoteOnDiscovery = finishDiscovery;
 
         window.addEventListener('online', function () {
-            if (!state.manualDisconnect && !state.authFailed && state.config.host && !isConnected()) {
-                state.reconnectAttempt = 0;
-                if (state.reconnectTimer) state.reconnectTimer = clearTimer(state.reconnectTimer);
-                connect();
+            if (!isConnected() && state.wsState !== 'connecting') {
+                rescanNow();
             }
         });
 
         document.addEventListener('visibilitychange', function () {
-            if (document.visibilityState === 'visible' && !state.manualDisconnect && !state.authFailed &&
-                state.config.host && !isConnected() && state.wsState !== 'connecting') {
-                state.reconnectAttempt = 0;
-                if (state.reconnectTimer) state.reconnectTimer = clearTimer(state.reconnectTimer);
-                connect();
+            if (document.visibilityState === 'visible' && !isConnected() &&
+                state.wsState !== 'connecting' && !state.scanning) {
+                rescanNow();
             }
         });
 
@@ -1115,32 +883,17 @@
                 try { state.ws.close(); } catch (e) { /* ignore */ }
             }
         });
-
-        // Called by MainActivity when Android's back button is pressed while the sheet is open.
-        window.__remoteCloseOverlay = closeSheet;
     }
 
     function cacheElements() {
         el.statusPill = document.getElementById('statusPill');
         el.statusLabel = document.getElementById('statusLabel');
-        el.settingsBtn = document.getElementById('settingsBtn');
+        el.scanBtn = document.getElementById('scanBtn');
         el.targetBar = document.getElementById('targetBar');
         el.targetText = document.getElementById('targetText');
         el.targetRefresh = document.getElementById('targetRefresh');
         el.playNote = document.getElementById('playNote');
         el.toast = document.getElementById('toast');
-        el.sheetBackdrop = document.getElementById('sheetBackdrop');
-        el.settingsSheet = document.getElementById('settingsSheet');
-        el.closeSheetBtn = document.getElementById('closeSheetBtn');
-        el.connectForm = document.getElementById('connectForm');
-        el.hostInput = document.getElementById('hostInput');
-        el.portInput = document.getElementById('portInput');
-        el.pinInput = document.getElementById('pinInput');
-        el.testResult = document.getElementById('testResult');
-        el.testBtn = document.getElementById('testBtn');
-        el.connectBtn = document.getElementById('connectBtn');
-        el.disconnectBtn = document.getElementById('disconnectBtn');
-        el.receiverMeta = document.getElementById('receiverMeta');
     }
 
     function init() {
@@ -1149,10 +902,10 @@
         bindUi();
         updateUI();
 
-        if (state.config.host) {
+        if (state.config.host && state.config.pin) {
             connect();
         } else {
-            openSheet();
+            startDiscovery();
         }
     }
 

@@ -30,7 +30,8 @@ async function boot(t, options) {
         config: testConfig(options.config),
         platform: platform,
         log: function () {},
-        version: TEST_VERSION
+        version: TEST_VERSION,
+        discovery: false
     });
     t.after(async function () {
         await receiver.close();

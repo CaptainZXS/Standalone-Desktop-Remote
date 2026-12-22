@@ -8,6 +8,7 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
@@ -18,7 +19,19 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.NetworkInterface
+import java.net.SocketTimeoutException
+import java.net.StandardProtocolFamily
+import java.nio.channels.DatagramChannel
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Single-activity Android WebView shell.
@@ -26,21 +39,28 @@ import java.io.ByteArrayInputStream
  * The entire remote-control UI lives in app/src/main/assets/www and is served to the
  * WebView through a virtual http://appassets.local origin. That gives the page a normal
  * web origin, so its WebSocket connection to the Windows receiver on the LAN is not
- * blocked as a file:// or mixed-content request. No UI or commands live in native code;
- * native code only hosts the WebView and handles the Android back button while a sheet
- * is open.
+ * blocked as a file:// or mixed-content request. Native code only hosts the WebView and
+ * performs UDP LAN discovery for the receiver; all UI and command logic stays in assets.
  */
 class MainActivity : Activity() {
 
     private lateinit var webView: WebView
+    private val discoveryRunning = AtomicBoolean(false)
 
     @Volatile
-    private var overlayOpen: Boolean = false
+    private var destroyed: Boolean = false
 
-    private inner class BackBridge {
+    private inner class RemoteBridge {
         @JavascriptInterface
-        fun setOverlayOpen(open: Boolean) {
-            overlayOpen = open
+        fun startDiscovery() {
+            if (destroyed) return
+            if (!discoveryRunning.compareAndSet(false, true)) return
+            Thread({ runDiscovery() }, "media-remote-discovery").start()
+        }
+
+        @JavascriptInterface
+        fun stopDiscovery() {
+            discoveryRunning.set(false)
         }
     }
 
@@ -111,7 +131,7 @@ class MainActivity : Activity() {
                     return true
                 }
             }
-            addJavascriptInterface(BackBridge(), "AndroidRemote")
+            addJavascriptInterface(RemoteBridge(), "AndroidRemote")
         }
 
         setContentView(webView)
@@ -174,6 +194,174 @@ class MainActivity : Activity() {
         "X-Content-Type-Options" to "nosniff"
     )
 
+    // -----------------------------------------------------------------
+    // LAN discovery (UDP broadcast to the Windows receiver)
+    // -----------------------------------------------------------------
+
+    private fun buildBroadcastTargets(): List<InetAddress> {
+        val targets = LinkedHashSet<InetAddress>()
+        try {
+            targets.add(InetAddress.getByName("255.255.255.255"))
+        } catch (e: Exception) {
+            // Continue with interface broadcast addresses.
+        }
+        try {
+            val interfaces = NetworkInterface.getNetworkInterfaces()
+            while (interfaces != null && interfaces.hasMoreElements()) {
+                val iface = interfaces.nextElement()
+                try {
+                    if (!iface.isUp || iface.isLoopback) continue
+                    for (interfaceAddress in iface.interfaceAddresses) {
+                        val address = interfaceAddress.address
+                        if (address is Inet4Address) {
+                            val broadcast = interfaceAddress.broadcast
+                            if (broadcast != null) targets.add(broadcast)
+                        }
+                    }
+                } catch (e: Exception) {
+                    // Skip a broken interface and try the rest.
+                }
+            }
+        } catch (e: Exception) {
+            // No interfaces available; the limited broadcast may still work.
+        }
+        return targets.toList()
+    }
+
+    private fun parseDiscoveryResponse(packet: DatagramPacket): JSONObject? {
+        val text = String(packet.data, packet.offset, packet.length, Charsets.UTF_8)
+        val json = try {
+            JSONObject(text)
+        } catch (e: Exception) {
+            return null
+        }
+        if (json.optString("type") != "receiver") return null
+        if (json.optString("service") != DISCOVERY_SERVICE) return null
+
+        val port = json.optInt("port", 0)
+        val pin = json.optString("pin", "")
+        if (port !in 1..65535 || pin.isEmpty()) return null
+
+        val address = packet.address ?: return null
+        val rawHost = address.hostAddress?.substringBefore('%') ?: return null
+        val host = if (rawHost.startsWith("::ffff:", ignoreCase = true)) {
+            rawHost.substring(7)
+        } else {
+            rawHost
+        }
+        if (host.isEmpty()) return null
+
+        return JSONObject()
+            .put("host", host)
+            .put("port", port)
+            .put("pin", pin)
+            .put("name", json.optString("name", ""))
+            .put("version", json.optString("version", ""))
+            .put("dryRun", json.optBoolean("dryRun", false))
+    }
+
+    private fun deliverDiscovery(json: String) {
+        if (destroyed) return
+        runOnUiThread {
+            if (destroyed) return@runOnUiThread
+            try {
+                webView.evaluateJavascript(
+                    "window.__remoteOnDiscovery && window.__remoteOnDiscovery(" +
+                        JSONObject.quote(json) + ");",
+                    null
+                )
+            } catch (e: Exception) {
+                // The WebView may be tearing down.
+            }
+        }
+    }
+
+    private fun runDiscovery() {
+        var socket: DatagramSocket? = null
+        try {
+            val targets = buildBroadcastTargets()
+            if (targets.isEmpty()) {
+                deliverDiscovery("[]")
+                return
+            }
+
+            val request = JSONObject()
+                .put("type", "discover")
+                .put("service", DISCOVERY_SERVICE)
+                .put("client", "android-webview")
+                .put("version", "1.1.0")
+                .toString()
+            val payload = request.toByteArray(Charsets.UTF_8)
+
+            val sock = try {
+                // Prefer an explicit IPv4 socket so broadcasts and reply addresses stay in IPv4.
+                DatagramChannel.open(StandardProtocolFamily.INET).socket().also { bound ->
+                    bound.bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), 0))
+                }
+            } catch (e: Exception) {
+                DatagramSocket()
+            }
+            sock.broadcast = true
+            sock.soTimeout = 250
+            socket = sock
+
+            val results = LinkedHashMap<String, JSONObject>()
+            val deadline = SystemClock.elapsedRealtime() + DISCOVERY_TIMEOUT_MS
+            var nextSend = 0L
+            var firstFoundAt = 0L
+
+            while (discoveryRunning.get() && SystemClock.elapsedRealtime() < deadline) {
+                val now = SystemClock.elapsedRealtime()
+                if (now >= nextSend) {
+                    for (address in targets) {
+                        try {
+                            sock.send(DatagramPacket(payload, payload.size, address, DISCOVERY_PORT))
+                        } catch (e: Exception) {
+                            // Try the remaining interfaces.
+                        }
+                    }
+                    nextSend = now + DISCOVERY_BURST_INTERVAL_MS
+                }
+
+                val buffer = ByteArray(2048)
+                val packet = DatagramPacket(buffer, buffer.size)
+                try {
+                    sock.receive(packet)
+                } catch (e: SocketTimeoutException) {
+                    if (firstFoundAt > 0L &&
+                        SystemClock.elapsedRealtime() - firstFoundAt >= DISCOVERY_GRACE_MS
+                    ) {
+                        break
+                    }
+                    continue
+                } catch (e: Exception) {
+                    break
+                }
+
+                val parsed = parseDiscoveryResponse(packet) ?: continue
+                val host = parsed.optString("host", "")
+                val port = parsed.optInt("port", 0)
+                if (host.isNotEmpty() && port in 1..65535) {
+                    results["$host:$port"] = parsed
+                    if (firstFoundAt == 0L) firstFoundAt = SystemClock.elapsedRealtime()
+                }
+            }
+
+            val array = JSONArray()
+            for (item in results.values) array.put(item)
+            deliverDiscovery(array.toString())
+        } catch (e: Exception) {
+            deliverDiscovery("[]")
+        } finally {
+            try {
+                socket?.close()
+            } catch (e: Exception) {
+                // Already closed.
+            }
+            discoveryRunning.set(false)
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         webView.onResume()
@@ -184,20 +372,9 @@ class MainActivity : Activity() {
         super.onPause()
     }
 
-    @Deprecated("Deprecated in Android API 33; still used for API 24-32 and app back handling")
-    @Suppress("DEPRECATION")
-    override fun onBackPressed() {
-        if (overlayOpen) {
-            webView.evaluateJavascript(
-                "window.__remoteCloseOverlay && window.__remoteCloseOverlay();",
-                null
-            )
-        } else {
-            super.onBackPressed()
-        }
-    }
-
     override fun onDestroy() {
+        destroyed = true
+        discoveryRunning.set(false)
         webView.removeJavascriptInterface("AndroidRemote")
         webView.loadUrl("about:blank")
         webView.destroy()
@@ -206,5 +383,10 @@ class MainActivity : Activity() {
 
     private companion object {
         const val VIRTUAL_HOST = "appassets.local"
+        const val DISCOVERY_SERVICE = "media-remote-receiver"
+        const val DISCOVERY_PORT = 8766
+        const val DISCOVERY_TIMEOUT_MS = 2500L
+        const val DISCOVERY_GRACE_MS = 350L
+        const val DISCOVERY_BURST_INTERVAL_MS = 450L
     }
 }
