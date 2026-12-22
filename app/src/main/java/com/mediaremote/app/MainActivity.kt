@@ -289,7 +289,7 @@ class MainActivity : Activity() {
                 .put("type", "discover")
                 .put("service", DISCOVERY_SERVICE)
                 .put("client", "android-webview")
-                .put("version", "1.1.0")
+                .put("version", "1.2.0")
                 .toString()
             val payload = request.toByteArray(Charsets.UTF_8)
 

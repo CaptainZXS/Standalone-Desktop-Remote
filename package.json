@@ -1,13 +1,13 @@
 {
   "name": "emby-media-web-remote",
-  "version": "1.1.0",
-  "description": "Media Remote: Android WebView remote control with automatic LAN discovery and a Windows key-injection receiver",
+  "version": "1.2.0",
+  "description": "Media Remote: Android WebView remote control with automatic LAN discovery, Emby presets, and a Windows key-injection receiver",
   "main": "receiver/server.js",
   "private": true,
   "scripts": {
     "start": "node receiver/server.js",
     "start:dry": "node receiver/server.js --dry-run",
-    "test": "node --test receiver/test/commands.test.js receiver/test/server.test.js receiver/test/windows-platform.test.js receiver/test/discovery.test.js",
+    "test": "node --test receiver/test/commands.test.js receiver/test/server.test.js receiver/test/windows-platform.test.js receiver/test/discovery.test.js receiver/test/presets.test.js receiver/test/app-ui.test.js",
     "build:exe": "node tools/build-receiver-exe.js",
     "build:exe:linux": "node tools/build-receiver-exe.js --linux"
   },

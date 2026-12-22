@@ -3,14 +3,21 @@
  * The UI is deliberately framework-free. The Android shell scans the local
  * network for the receiver (UDP discovery exposed through the AndroidRemote
  * bridge), the app connects to the discovered WebSocket, sends whitelisted
- * command IDs and renders the receiver's result. The actual key bindings live
- * in receiver/src/commands.js; the receiver sends their display names on
- * connect so the hints here follow any future remapping automatically.
+ * command IDs and renders the receiver's result. The receiver remains the
+ * single source of truth for keyboard shortcuts; the built-in presets in
+ * keybindings.js (Default Remote and Emby Media Server) map remote actions to
+ * whitelisted receiver command IDs and persist per-preset overrides without
+ * touching other presets.
  */
 (function () {
     'use strict';
 
     var STORAGE_KEY = 'mediaRemote.connection.v1';
+    var keybindings = window.MediaRemoteKeybindings;
+    var COMMAND_META = keybindings.COMMAND_META;
+    var ACTIONS = keybindings.ACTIONS;
+    var PRESETS = keybindings.PRESETS;
+    var PRESET_ORDER = keybindings.PRESET_ORDER;
     var DEFAULT_PORT = 8765;
     var CONNECT_TIMEOUT_MS = 7500;
     var COMMAND_TIMEOUT_MS = 5000;
@@ -19,30 +26,6 @@
     var MAX_PENDING = 24;
     var DISCOVERY_FALLBACK_MS = 4500;
     var DISCOVERY_RETRY_MS = 1600;
-
-    // UI-side metadata only (labels, fallback hints, toast text). No key codes here.
-    // The receiver is the single source of truth for actual keyboard shortcuts.
-    var COMMAND_META = {
-        'nav.back': { label: 'Back', hint: 'Alt+Left' },
-        'nav.home': { label: 'Home', hint: 'Home' },
-        'nav.forward': { label: 'Forward', hint: 'Alt+Right' },
-        'play.previous': { label: 'Previous', hint: 'Ctrl+B' },
-        'play.toggle': { label: 'Play / Pause', hint: 'Space' },
-        'play.next': { label: 'Next', hint: 'Ctrl+F' },
-        'play.rewind': { label: 'Rewind', hint: 'Shift+Left' },
-        'play.stop': { label: 'Stop', hint: 'Ctrl+Shift+S' },
-        'play.fastForward': { label: 'Fast-forward', hint: 'Shift+Right' },
-        'volume.down': { label: 'Volume down', hint: 'F9' },
-        'volume.mute': { label: 'Mute', hint: 'F8' },
-        'volume.up': { label: 'Volume up', hint: 'F10' },
-        'play.audio': { label: 'Audio track', hint: 'Ctrl+Shift+A' },
-        'play.subtitle': { label: 'Subtitle track', hint: 'Ctrl+U' },
-        'play.fullscreen': { label: 'Fullscreen', hint: 'F' },
-        'play.selected': { label: 'Play selected', hint: 'Ctrl+Shift+P' },
-        'nav.scrollUp': { label: 'Scroll up', hint: 'PageUp' },
-        'nav.scrollDown': { label: 'Scroll down', hint: 'PageDown' },
-        'nav.end': { label: 'End of list', hint: 'End' }
-    };
 
     var ERROR_TEXT = {
         INJECTION_FAILED: 'Windows rejected the key input. Try again.',
@@ -56,6 +39,7 @@
 
     var state = {
         config: loadConfig(),
+        presetStore: keybindings.loadStore(window.localStorage),
         ws: null,
         wsState: 'offline', // offline | connecting | connected
         authenticated: false,
@@ -121,6 +105,136 @@
     function formatAddress(cfg) {
         if (!cfg || !cfg.host) return '';
         return formatHostForUrl(cfg.host) + ':' + cfg.port;
+    }
+
+    // ---------------------------------------------------------------------
+    // Presets and custom keybinds
+    // ---------------------------------------------------------------------
+
+    function activePreset() {
+        return keybindings.getPreset(state.presetStore.activePreset);
+    }
+
+    function persistPresetStore() {
+        keybindings.saveStore(window.localStorage, state.presetStore);
+    }
+
+    function activeBinding(actionId) {
+        return keybindings.getBinding(state.presetStore, actionId);
+    }
+
+    function updateBindingHints() {
+        var hints = document.querySelectorAll('[data-hint]');
+        for (var i = 0; i < hints.length; i++) {
+            var hintEl = hints[i];
+            var actionId = hintEl.getAttribute('data-hint');
+            var binding = activeBinding(actionId);
+            var info = binding ? COMMAND_META[binding] : null;
+            if (info && typeof info.shortcut === 'string' && info.shortcut) {
+                hintEl.textContent = info.shortcut;
+            }
+        }
+    }
+
+    function updatePlayNote() {
+        var binding = activeBinding('play.toggle');
+        var info = binding ? COMMAND_META[binding] : null;
+        if (el.playNote && info && typeof info.shortcut === 'string') {
+            el.playNote.textContent = info.shortcut + ' to play / pause';
+        }
+    }
+
+    function updatePresetUi() {
+        var preset = activePreset();
+        if (el.presetExtras) el.presetExtras.hidden = preset.showExtras !== true;
+        if (el.presetBtn) {
+            el.presetBtn.setAttribute('aria-label', 'Presets and custom keybinds. Active preset: ' + preset.name);
+            el.presetBtn.setAttribute('title', 'Presets & keybinds — ' + preset.name);
+        }
+        updateBindingHints();
+        updatePlayNote();
+    }
+
+    function buildPresetOptions(select) {
+        while (select.firstChild) select.removeChild(select.firstChild);
+        PRESET_ORDER.forEach(function (id) {
+            var preset = PRESETS[id];
+            if (!preset) return;
+            var option = document.createElement('option');
+            option.value = id;
+            option.textContent = preset.name;
+            select.appendChild(option);
+        });
+    }
+
+    function renderPresetBindings() {
+        if (!el.presetBindings) return;
+        while (el.presetBindings.firstChild) el.presetBindings.removeChild(el.presetBindings.firstChild);
+
+        var preset = activePreset();
+        ACTIONS.forEach(function (action) {
+            var row = document.createElement('div');
+            row.className = 'binding-row';
+            var current = activeBinding(action.id);
+            var builtin = preset.bindings[action.id];
+            row.setAttribute('data-custom', current !== builtin ? 'true' : 'false');
+
+            var label = document.createElement('span');
+            label.className = 'binding-label';
+            label.textContent = action.label;
+
+            var select = document.createElement('select');
+            select.className = 'binding-select';
+            select.setAttribute('data-action', action.id);
+            select.setAttribute('aria-label', 'Shortcut for ' + action.label);
+            Object.keys(COMMAND_META).forEach(function (commandId) {
+                var info = COMMAND_META[commandId];
+                var option = document.createElement('option');
+                option.value = commandId;
+                option.textContent = info.label + ' — ' + info.shortcut;
+                select.appendChild(option);
+            });
+            select.value = current;
+            select.addEventListener('change', function () {
+                if (!keybindings.setBinding(state.presetStore, action.id, select.value)) return;
+                persistPresetStore();
+                updateBindingHints();
+                updatePlayNote();
+                row.setAttribute('data-custom', select.value !== preset.bindings[action.id] ? 'true' : 'false');
+                showToast(action.label + ' saved', 'ok', 900);
+            });
+
+            row.appendChild(label);
+            row.appendChild(select);
+            el.presetBindings.appendChild(row);
+        });
+    }
+
+    function renderPresetSheet() {
+        if (!el.presetSheet) return;
+        if (el.presetSelect) {
+            buildPresetOptions(el.presetSelect);
+            el.presetSelect.value = state.presetStore.activePreset;
+        }
+        var preset = activePreset();
+        if (el.presetNote) el.presetNote.textContent = preset.description || '';
+        renderPresetBindings();
+    }
+
+    function openPresetSheet() {
+        if (!el.presetSheet) return;
+        renderPresetSheet();
+        el.presetSheet.hidden = false;
+        document.body.classList.add('sheet-open');
+        if (el.presetCloseBtn) {
+            try { el.presetCloseBtn.focus(); } catch (e) { /* ignore */ }
+        }
+    }
+
+    function closePresetSheet() {
+        if (!el.presetSheet) return;
+        el.presetSheet.hidden = true;
+        document.body.classList.remove('sheet-open');
     }
 
     // ---------------------------------------------------------------------
@@ -231,7 +345,7 @@
                     type: 'auth',
                     pin: cfg.pin,
                     client: 'android-webview',
-                    version: '1.1.0'
+                    version: '1.2.0'
                 }));
             } catch (e) {
                 try { ws.close(); } catch (closeError) { /* ignore */ }
@@ -510,20 +624,11 @@
 
     function applyReceiverCommands(commands) {
         state.receiverCommands = commands;
-
-        var hints = document.querySelectorAll('[data-hint]');
-        for (var i = 0; i < hints.length; i++) {
-            var hintEl = hints[i];
-            var id = hintEl.getAttribute('data-hint');
-            var info = commands[id];
-            if (info && typeof info.shortcut === 'string' && info.shortcut) {
-                hintEl.textContent = info.shortcut;
-            }
-        }
-
-        var playInfo = commands['play.toggle'];
-        if (el.playNote && playInfo && typeof playInfo.shortcut === 'string') {
-            el.playNote.textContent = playInfo.shortcut + ' to play / pause';
+        keybindings.mergeReceiverCommands(commands);
+        updateBindingHints();
+        updatePlayNote();
+        if (el.presetSheet && !el.presetSheet.hidden) {
+            renderPresetSheet();
         }
     }
 
@@ -571,10 +676,15 @@
         }, duration || 120);
     }
 
-    function sendCommand(command, button, options) {
+    function sendCommand(actionId, button, options) {
         options = options || {};
-        var meta = COMMAND_META[command];
-        if (!meta) return;
+        var action = keybindings.getAction(actionId);
+        if (!action) return;
+        var commandId = activeBinding(actionId);
+        if (!commandId || !COMMAND_META[commandId]) {
+            showToast('That shortcut is not available on the receiver.', 'error', 2200);
+            return;
+        }
 
         if (!isConnected()) {
             if (state.wsState === 'connecting') {
@@ -604,14 +714,15 @@
         }, COMMAND_TIMEOUT_MS);
 
         state.pending.set(id, {
-            command: command,
-            label: meta.label,
+            command: commandId,
+            action: actionId,
+            label: action.label,
             quiet: quiet,
             timeout: timeout
         });
 
         try {
-            state.ws.send(JSON.stringify({ type: 'command', id: id, command: command }));
+            state.ws.send(JSON.stringify({ type: 'command', id: id, command: commandId }));
         } catch (e) {
             window.clearTimeout(timeout);
             state.pending.delete(id);
@@ -831,14 +942,14 @@
         var buttons = document.querySelectorAll('[data-command]');
         for (var i = 0; i < buttons.length; i++) {
             (function (button) {
-                var command = button.getAttribute('data-command');
-                if (!command || !COMMAND_META[command]) return;
+                var actionId = button.getAttribute('data-command');
+                if (!actionId || !keybindings.getAction(actionId)) return;
 
                 if (button.getAttribute('data-repeat') === 'true') {
-                    bindRepeatButton(button, command);
+                    bindRepeatButton(button, actionId);
                 } else {
                     button.addEventListener('click', function () {
-                        sendCommand(command, button, { quiet: false });
+                        sendCommand(actionId, button, { quiet: false });
                     });
                 }
             })(buttons[i]);
@@ -859,6 +970,35 @@
                 requestStatus();
             } else {
                 rescanNow();
+            }
+        });
+
+        if (el.presetBtn) el.presetBtn.addEventListener('click', openPresetSheet);
+        if (el.presetCloseBtn) el.presetCloseBtn.addEventListener('click', closePresetSheet);
+        if (el.presetSheet) {
+            el.presetSheet.addEventListener('click', function (event) {
+                if (event.target === el.presetSheet) closePresetSheet();
+            });
+        }
+        if (el.presetSelect) {
+            el.presetSelect.addEventListener('change', function () {
+                if (!keybindings.selectPreset(state.presetStore, el.presetSelect.value)) return;
+                persistPresetStore();
+                updatePresetUi();
+                renderPresetSheet();
+                showToast(activePreset().name + ' selected', 'ok', 1000);
+            });
+        }
+        if (el.presetSaveBtn) {
+            el.presetSaveBtn.addEventListener('click', function () {
+                persistPresetStore();
+                updatePresetUi();
+                showToast('Keybinds saved', 'ok', 1100);
+            });
+        }
+        document.addEventListener('keydown', function (event) {
+            if (event.key === 'Escape' && el.presetSheet && !el.presetSheet.hidden) {
+                closePresetSheet();
             }
         });
 
@@ -889,10 +1029,18 @@
         el.statusPill = document.getElementById('statusPill');
         el.statusLabel = document.getElementById('statusLabel');
         el.scanBtn = document.getElementById('scanBtn');
+        el.presetBtn = document.getElementById('presetBtn');
         el.targetBar = document.getElementById('targetBar');
         el.targetText = document.getElementById('targetText');
         el.targetRefresh = document.getElementById('targetRefresh');
         el.playNote = document.getElementById('playNote');
+        el.presetExtras = document.getElementById('presetExtras');
+        el.presetSheet = document.getElementById('presetSheet');
+        el.presetCloseBtn = document.getElementById('presetCloseBtn');
+        el.presetSelect = document.getElementById('presetSelect');
+        el.presetNote = document.getElementById('presetNote');
+        el.presetBindings = document.getElementById('presetBindings');
+        el.presetSaveBtn = document.getElementById('presetSaveBtn');
         el.toast = document.getElementById('toast');
     }
 
@@ -900,6 +1048,7 @@
         cacheElements();
         bindButtons();
         bindUi();
+        updatePresetUi();
         updateUI();
 
         if (state.config.host && state.config.pin) {
